@@ -210,6 +210,213 @@ class TestClaudeCLIProvider:
             assert "Subscription" in p.provider_name or "CLI" in p.provider_name
 
 
+# ── Symbol extraction ───────────────────────────────────────
+
+
+class TestExtractSymbol:
+    """_extract_symbol: natural-language names vs explicit tickers."""
+
+    @pytest.fixture
+    def provider(self):
+        # _extract_symbol reads only class-level state.
+        return ClaudeCLIProvider.__new__(ClaudeCLIProvider)
+
+    # ── Reported false positives (#221) ──────────────────────
+
+    def test_results_does_not_select_lt(self, provider):
+        # #221 owns symbol extraction; SME data/paper-trading stays in #222.
+        text = "Analyse TECHD-SM. Consider the results, collections and the order book"
+        assert provider._extract_symbol(text) == "TECHD-SM"
+
+    def test_results_alone_does_not_select_lt(self, provider):
+        assert provider._extract_symbol("the results were in line with estimates") == ""
+
+    def test_switch_and_pitch_do_not_select_itc(self, provider):
+        assert provider._extract_symbol("check the switch and pitch") == ""
+
+    def test_short_alias_inside_word_is_not_a_match(self, provider):
+        assert provider._extract_symbol("the halts were temporary") == ""
+
+    def test_ampersand_alias_inside_plural_is_not_a_match(self, provider):
+        assert provider._extract_symbol("m&ms") == ""
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("a multibagger stock", ""),
+            ("the collections were delayed", ""),
+            ("the order book was thin", ""),
+            ("results_lt", ""),
+            ("results-lt", ""),
+            ("hdfc_bank", ""),
+            ("tata_motors", ""),
+            ("m&m_extra", ""),
+            ("m&m-extra", ""),
+            ("COVID-19", ""),
+            ("(reliance)", "RELIANCE"),
+            ('"reliance"', "RELIANCE"),
+            ("reliance?", "RELIANCE"),
+            ("HDFC Bank.", "HDFCBANK"),
+            ("Tata Motors", "TATAMOTORS"),
+            ("M&M’s results", "M&M"),
+            ("hdfc-bank", "HDFCBANK"),
+            ("tata-motors", "TATAMOTORS"),
+            ("bajaj-auto", "BAJAJ-AUTO"),
+            ("bajaj-auto-extra", ""),
+            ("bajaj-auto_extra", ""),
+            ("prefix_bajaj-auto", ""),
+            ("bajaj-auto_2", ""),
+            ("hdfc-bank_extra", ""),
+            ("BAJAJ-AUTO_EXTRA", ""),
+        ],
+    )
+    def test_word_boundaries_and_alias_punctuation(self, provider, text, expected):
+        assert provider._extract_symbol(text) == expected
+
+    # ── Natural-language names and dictionary aliases ────────
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("reliance", "RELIANCE"),
+            ("How is Reliance doing?", "RELIANCE"),
+            ("analyse larsen", "LT"),
+            ("What is the lt quote?", "LT"),
+            ("hdfc bank", "HDFCBANK"),
+            ("compare hdfc bank and hdfc", "HDFCBANK"),
+            ("HDFC Bank", "HDFCBANK"),
+            ("HDFC BANK and reliance", "HDFCBANK"),
+            ("INFOSYS", "INFY"),
+            ("TATA MOTORS", "TATAMOTORS"),
+            ("Analyse Bajaj-Auto", "BAJAJ-AUTO"),
+            ("Analyse TECHD. Consider the results", "TECHD"),
+            ("m&m", "M&M"),
+            ("M&M's results", "M&M"),
+        ],
+    )
+    def test_company_names_and_tickers(self, provider, text, expected):
+        assert provider._extract_symbol(text) == expected
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("TECHD-SM", "TECHD-SM"),
+            ("NSE:TECHD-SM", "TECHD-SM"),
+            ("TECHD-SM and reliance", "TECHD-SM"),
+            ("NSE:TECHD-SM and reliance", "TECHD-SM"),
+            ("TECHD-SM's results", "TECHD-SM"),
+            ("TECHD-SM’s results", "TECHD-SM"),
+            ("TECHD-SM.NS", "TECHD-SM"),
+            ("TECHD-SM.NS and reliance", "TECHD-SM"),
+            ("BAJAJ-AUTO", "BAJAJ-AUTO"),
+            ("BAJAJ-AUTO and TECHD-SM", "BAJAJ-AUTO"),
+            (
+                "Analyse TECHD-SM. Consider the results, collections and the "
+                "order book. What about BAJAJ-AUTO?",
+                "BAJAJ-AUTO",
+            ),
+            ("NSE:BAJAJ-AUTO looks strong", "BAJAJ-AUTO"),
+            ("NSE:TECHD-SM.NS", "TECHD-SM"),
+            ("TATA-MOTORS", "TATAMOTORS"),
+            ("HDFC-BANK", "HDFCBANK"),
+            ("ICICI-BANK", "ICICIBANK"),
+            ("TATA-STEEL", "TATASTEEL"),
+            ("BAJAJ-FINANCE", "BAJFINANCE"),
+            ("ADANI-PORTS", "ADANIPORTS"),
+            ("TECHD_SM", ""),
+            ("TECHD-SM_extra", ""),
+        ],
+    )
+    def test_hyphenated_explicit_tickers(self, provider, text, expected):
+        assert provider._extract_symbol(text) == expected
+
+    # ── Explicit tickers and noise words ─────────────────────
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("RELIANCE", "RELIANCE"),
+            ("BUY RELIANCE", "RELIANCE"),
+            ("I am BUYING RELIANCE", "RELIANCE"),
+            ("NSE:RELIANCE", "RELIANCE"),
+            ("BSE:TCS looks strong", "TCS"),
+            ("NSE:HDFC BANK", "HDFCBANK"),
+            ("NSE:TATA MOTORS", "TATAMOTORS"),
+            ("NSE:ICICI BANK", "ICICIBANK"),
+            ("NSE:STATE BANK", "SBIN"),
+            ("NSE:TATA MOTORS_extra", ""),
+            ("NSE:STATE BANK_extra", ""),
+            ("NSE:BAJAJ AUTO_extra", ""),
+            ("NSE:TATA MOTORSX", ""),
+            ("NSE:INFOSYS", "INFY"),
+            ("NSE:HDFC-BANK", "HDFCBANK"),
+            ("NSE:TCS/NS", "TCS"),
+            ("Compare TCS with reliance", "TCS"),
+            ("HAL and reliance", "HAL"),
+            ("NSE:HAL and reliance", "HAL"),
+            ("NSE:HAL’s", "HAL"),
+            ("NSE:HAL}", "HAL"),
+            ("NSE:HAL–", "HAL"),
+            ("TECHD and reliance", "TECHD"),
+            ("BUY TECHD", "TECHD"),
+            ("NSE:NIFTY and NSE:HAL", "HAL"),
+            ("NSE:NIFTY and NSE:TECHD-SM", "TECHD-SM"),
+            ("NSE:VIX and BSE:TCS looks strong", "TCS"),
+            ("(NSE:HAL)", "HAL"),
+            ("NSE:HAL, reliance", "HAL"),
+            ("NSE:HAL_", ""),
+            ("BUY", ""),
+            ("NSE:NIFTY", ""),
+        ],
+    )
+    def test_explicit_symbols_and_noise_words(self, provider, text, expected):
+        assert provider._extract_symbol(text) == expected
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("I am BUYING reliance", "RELIANCE"),
+            ("COMPARE reliance with HAL", "HAL"),
+            ("WHAT about reliance", "RELIANCE"),
+            ("SHOW TECHD", "TECHD"),
+            ("ORDER reliance", "RELIANCE"),
+            ("STOCK HAL", "HAL"),
+            ("HELLO INFOSYS", "INFY"),
+            ("HELLO HDFC BANK", "HDFCBANK"),
+            ("HELLO TATA MOTORS", "TATAMOTORS"),
+            ("LARSEN & TOUBRO", "LT"),
+            ("P&L of reliance", "RELIANCE"),
+            ("R&D spending of reliance", "RELIANCE"),
+            ("M&A activity in reliance", "RELIANCE"),
+            ("HELLO reliance", "RELIANCE"),
+            ("HAL.NS", "HAL"),
+            ("HAL’s results", "HAL"),
+        ],
+    )
+    def test_ordinary_uppercase_words_do_not_hijack(self, provider, text, expected):
+        assert provider._extract_symbol(text) == expected
+
+    @pytest.mark.parametrize("keyword", list(ClaudeCLIProvider._KEYWORD_TOOL_MAP))
+    def test_uppercase_keyword_words_do_not_hijack_alias(self, provider, keyword):
+        assert provider._extract_symbol(f"{keyword.upper()} reliance") == "RELIANCE"
+
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("HELLO HAL", "HAL"),
+            ("HELLO TECHD", "TECHD"),
+            ("HAL TECHD", ""),
+            ("FOO BAR", ""),
+            ("HELLO HAL and reliance", "HAL"),
+            ("HAL HAL", "HAL"),
+            ("HELLO TCS", "TCS"),
+            ("HELLO RELIANCE", "RELIANCE"),
+        ],
+    )
+    def test_ambiguous_uppercase_fallback_does_not_guess(self, provider, text, expected):
+        assert provider._extract_symbol(text) == expected
+
+
 # ── Print tool call ──────────────────────────────────────────
 
 
