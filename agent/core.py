@@ -951,6 +951,7 @@ class ClaudeCLIProvider(LLMProvider):
         "larsen": "LT",
         "bajaj finance": "BAJFINANCE",
         "bajaj finserv": "BAJFINSV",
+        "bajaj auto": "BAJAJ-AUTO",
         "bajaj": "BAJFINANCE",
         "hul": "HINDUNILVR",
         "hindustan unilever": "HINDUNILVR",
@@ -1050,26 +1051,17 @@ class ClaudeCLIProvider(LLMProvider):
 
     def _extract_symbol(self, text: str) -> str:
         """
-        Extract a stock symbol from user text.
+        Extract a stock symbol from user text, or "" when nothing is explicit.
 
-        Handles:
-          - Explicit symbols: "NSE:RELIANCE", "RELIANCE"
-          - Natural names:    "reliance", "hdfc bank", "tata motors"
+        Precedence (whole words only, so "results" never means "lt"):
+          1. Exchange-qualified: "NSE:RELIANCE", "BSE:TCS", "NSE:HDFC BANK"
+          2. Uppercase known tickers: "TCS", "M&M"
+          3. A single other uppercase token: "HAL and reliance" -> HAL
+          4. Natural-language names: "reliance", "hdfc bank", "bajaj-auto"
+        Ambiguous or malformed input returns "" instead of a guess.
         """
         import re
 
-        # 1. Try the stock-name dictionary first (longest match wins)
-        text_lower = text.lower()
-        best_name = ""
-        best_sym = ""
-        for name, sym in self._STOCK_NAMES.items():
-            if name in text_lower and len(name) > len(best_name):
-                best_name = name
-                best_sym = sym
-        if best_sym:
-            return best_sym
-
-        # 2. Fall back to uppercase regex: "NSE:RELIANCE" or standalone "RELIANCE"
         _noise = {
             "NIFTY",
             "BANKNIFTY",
@@ -1174,13 +1166,127 @@ class ClaudeCLIProvider(LLMProvider):
             "SIGNAL",
             "PATTERN",
         }
-        m = re.search(
-            r"(?:NSE:|BSE:)?([A-Z][A-Z0-9&]{1,19})"
-            r'(?=[\s"\'.,;:\]\)—?!]|$)',
-            text,
+        # Ordinary uppercase prompt words must not outrank dictionary aliases.
+        _noise.update(
+            word.upper() for keyword in self._KEYWORD_TOOL_MAP for word in keyword.split()
         )
-        if m and m.group(1) not in _noise:
-            return m.group(1)
+        _noise.update(
+            """
+            ABOUT AFTER AI ALL AN ANY ARE AS ASK AT BE BEEN BEFORE BEST BETTER
+            BOOK BUYING BY CAN CANCEL CHECK CONFIRM COULD DID DO DOES FIND GET
+            GIVE GOOD HAD HAS HAVE HELLO HELP HEY HI HOW IF IN IS IT ITS JUST
+            LIKE LOOK MAKE MANY MAY ME MIGHT MORE MOST MUCH MUST MY NEED NO NOW
+            OF OK OKAY ON ONLY OR ORDER PLACE PLEASE SEE SELLING SHARE SHARES
+            SHOW SO SOME STOCK STOCKS SUGGEST SUGGESTION TAKE TELL THAN THANKS
+            THAT THEM THEN THERE THESE THEY THIS THOSE TODAY TOO TRY UP US VERY
+            WANT WAS WE WERE WHAT WHEN WHERE WHICH WHO WHY WILL WITH WOULD YES
+            YOU YOUR IV
+            """.split()
+        )
+        # One optional hyphen covers both NSE symbols like BAJAJ-AUTO and
+        # Yahoo-style SME tickers like TECHD-SM; never split them into parts.
+        token = r"[A-Z][A-Z0-9&]{1,19}(?:-[A-Z][A-Z0-9&]{1,19})?"
+        end = r"(?![A-Za-z0-9&_-])"
+
+        # 1. Exchange-qualified symbols are explicit: "NSE:RELIANCE", "BSE:TCS".
+        #    Scan every candidate so a noise token cannot hide a later one.
+        multiword_aliases = [
+            (
+                name,
+                re.compile(r"\s+".join(re.escape(word) for word in name.split()) + end),
+                sym,
+            )
+            for name, sym in sorted(
+                self._STOCK_NAMES.items(), key=lambda item: len(item[0]), reverse=True
+            )
+            if " " in name
+        ]
+        # A multiword alias that fails its end boundary ("NSE:TATA MOTORSX")
+        # is malformed: fall back to "" rather than truncate to the first word
+        # (which the dictionary could resolve to a different company).
+        invalid_exchange_alias = False
+        for prefix in re.finditer(r"(?<![A-Za-z0-9_&-])(?:NSE|BSE):", text):
+            rest = text[prefix.end() :]
+            rest_lower = rest.lower()
+            for _, pattern, sym in multiword_aliases:
+                if pattern.match(rest_lower):
+                    return sym
+            if any(rest_lower.startswith(name) for name, _, _ in multiword_aliases):
+                invalid_exchange_alias = True
+                continue
+            m = re.match(rf"({token}){end}", rest)
+            if not m:
+                continue
+            ticker = m.group(1)
+            if ticker in _noise:
+                continue
+            alias = ticker.lower()
+            if alias in self._STOCK_NAMES:
+                return self._STOCK_NAMES[alias]
+            normalized = alias.replace("-", " ")
+            if normalized in self._STOCK_NAMES:
+                return self._STOCK_NAMES[normalized]
+            return ticker
+        if invalid_exchange_alias:
+            return ""
+
+        # 2. An uppercase known ticker beats a natural-language name.
+        upper = rf"(?<![A-Za-z0-9_&-])({token}){end}"
+        known_symbols = set(self._STOCK_NAMES.values())
+        for m in re.finditer(upper, text):
+            if m.group(1) in known_symbols:
+                return m.group(1)
+
+        # 3. A single other non-noise uppercase token is an explicit ticker
+        #    ("HAL and reliance" -> HAL, "BUY TECHD" -> TECHD). Words that are
+        #    part of dictionary aliases compete with it, so the dictionary
+        #    decides ("HELLO INFOSYS" -> INFY, "LARSEN & TOUBRO" -> LT).
+        #    Pseudo-tickers containing "&" and two unknown tokens are ambiguous:
+        #    do not guess; let the dictionary decide, or return "".
+        alias_words = set(self._STOCK_NAMES)
+        for name in self._STOCK_NAMES:
+            alias_words.update(name.split())
+        unknown: set[str] = set()
+        alias_competes = False
+        for m in re.finditer(upper, text):
+            ticker = m.group(1)
+            if ticker in _noise:
+                continue
+            # Ignore Yahoo Finance suffixes: "HAL.NS" -> "HAL".
+            if ticker in {"NS", "BO"} and m.start(1) > 0 and text[m.start(1) - 1] == ".":
+                continue
+            if "&" in ticker:
+                continue
+            lower = ticker.lower()
+            if lower in alias_words or lower.replace("-", " ") in self._STOCK_NAMES:
+                alias_competes = True
+                continue
+            unknown.add(ticker)
+            if len(unknown) > 1:
+                break
+        if len(unknown) == 1 and not alias_competes:
+            return unknown.pop()
+
+        # 4. Stock-name dictionary on whole words only (longest match wins).
+        #    A hyphenated compound only matches when its full normalized token
+        #    is an alias ("hdfc-bank" -> "hdfc bank"), never one segment of it.
+        text_lower = text.lower()
+        hyphen_phrases = {
+            part.replace("-", " ")
+            for part in re.findall(r"(?<![\w-])([a-z0-9&]+(?:-[a-z0-9&]+)+)(?![\w-])", text_lower)
+        }
+        best_name = ""
+        best_sym = ""
+        for name, sym in self._STOCK_NAMES.items():
+            if len(name) <= len(best_name):
+                continue
+            if name in hyphen_phrases or re.search(
+                rf"(?<![\w-]){re.escape(name)}(?![\w-])", text_lower
+            ):
+                best_name = name
+                best_sym = sym
+        if best_sym:
+            return best_sym
 
         return ""
 
